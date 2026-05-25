@@ -3,7 +3,6 @@ import Balance from "../models/Balance.js";
 import ExpenseTx from "../models/ExpenseTx.js";
 import BalanceTx from "../models/BalanceTx.js";
 
-// Controller to generate daily transactional reports and running balances
 export const getFinancialReport = async (req, res) => {
   try {
     const { from, to } = req.query;
@@ -24,265 +23,170 @@ export const getFinancialReport = async (req, res) => {
     let edistrict = balance?.openingEdistrict || 0;
     let psa = balance?.openingPSA || 0;
 
-    // Fetch all records prior to the start date
-    const [prevTransactions, prevExpenses, prevBalances] = await Promise.all([
-      Transaction.find({ date: { $lt: start } }),
-      ExpenseTx.find({ date: { $lt: start } }),
-      BalanceTx.find({ date: { $lt: start } }),
+    const [allTransactions, allExpenses, allBalances] = await Promise.all([
+      Transaction.find(),
+      ExpenseTx.find(),
+      BalanceTx.find(),
     ]);
 
-    const prevAll = [
-      ...prevTransactions.map((t) => ({ ...t.toObject(), category: "tx" })),
-      ...prevExpenses.map((e) => ({ ...e.toObject(), category: "expense" })),
-      ...prevBalances.map((b) => ({ ...b.toObject(), category: "balance" })),
+    const everything = [
+      ...allTransactions.map((t) => ({ ...t.toObject(), category: "tx" })),
+      ...allExpenses.map((e) => ({ ...e.toObject(), category: "expense" })),
+      ...allBalances.map((b) => ({ ...b.toObject(), category: "balance" })),
     ];
 
-    prevAll.sort((a, b) => new Date(a.date) - new Date(b.date));
+    everything.sort((a, b) => new Date(a.date) - new Date(b.date));
 
-    // T+1 Settlement ട്രാക്ക് ചെയ്യാൻ ഹിസ്റ്ററി മാപ്പ്
-    const prevDayGpayMap = {};
-
-    prevAll.forEach((item) => {
+    // 1. ഓരോ ദിവസത്തെയും ഡാറ്റ ഗ്രൂപ്പ് ചെയ്യുന്നു
+    const dailyData = {};
+    everything.forEach((item) => {
       const dateStr = item.date.toISOString().split("T")[0];
-      
-      if (item.category === "tx") {
-        // 🟢 തിരുത്തിയത്: ടോട്ടൽ എമൗണ്ട് കൂട്ടി ജിപേ കുറയ്ക്കുന്നതിന് പകരം, കയ്യിൽ കിട്ടുന്ന യഥാർത്ഥ ക്യാഷ് (splitCash) മാത്രം കൂട്ടുന്നു.
-        cash += item.splitCash || 0;
-        
-        sbiCurrent -= item.bankAmount || 0;
-        edistrict -= item.edistrictAmount || 0;
-        psa -= item.psaAmount || 0;
-
-        // അതത് ദിവസത്തെ ജിപേ തുക വാലറ്റിലേക്ക് മാറ്റുന്നു
-        prevDayGpayMap[dateStr] = (prevDayGpayMap[dateStr] || 0) + (item.gpayAmount || 0);
-      } else if (item.category === "expense") {
-        cash -= item.amount;
-      } else if (item.category === "balance") {
-        if (item.type === "SBI Current Account") {
-          cash -= item.amount;
-          sbiCurrent += item.amount;
-        } else if (item.type === "SBI Savings Account") {
-          cash -= item.amount;
-          sbiSavings += item.amount;
-        } else if (item.type === "Edistrict") {
-          sbiCurrent -= item.amount;
-          edistrict += item.amount;
-        } else if (item.type === "PSA") {
-          psa += item.amount;
-        }
+      if (!dailyData[dateStr]) {
+        dailyData[dateStr] = { transactions: [], expenses: [], balances: [] };
       }
-
-      // T+1 Settlement Logic (History)
-      const currentItemDate = new Date(dateStr);
-      currentItemDate.setDate(currentItemDate.getDate() - 1);
-      const yesterdayStr = currentItemDate.toISOString().split("T")[0];
-
-      if (prevDayGpayMap[yesterdayStr]) {
-        sbiCurrent += prevDayGpayMap[yesterdayStr];
-        delete prevDayGpayMap[yesterdayStr];
-      }
+      if (item.category === "tx") dailyData[dateStr].transactions.push(item);
+      else if (item.category === "expense") dailyData[dateStr].expenses.push(item);
+      else if (item.category === "balance") dailyData[dateStr].balances.push(item);
     });
 
-    // From Date-ന് തൊട്ട് മുൻപത്തെ ദിവസത്തെ ജിപേ ബാങ്കിലേക്ക് ക്രെഡിറ്റ് ആയോ എന്ന് ഉറപ്പുവരുത്തുന്നു
-    const dayBeforeStart = new Date(start);
-    dayBeforeStart.setDate(dayBeforeStart.getDate() - 1);
-    const dayBeforeStartStr = dayBeforeStart.toISOString().split("T")[0];
-    if (prevDayGpayMap[dayBeforeStartStr]) {
-      sbiCurrent += prevDayGpayMap[dayBeforeStartStr];
-    }
-
-    // Fetch records for the currently requested date window
-    const [transactions, expenses, balances] = await Promise.all([
-      Transaction.find({ date: { $gte: start, $lt: end } }),
-      ExpenseTx.find({ date: { $gte: start, $lt: end } }),
-      BalanceTx.find({ date: { $gte: start, $lt: end } }),
-    ]);
+    // 2. 🟢 [SUNDAY / GAP FIX]: ഡാറ്റാബേസിലെ ആദ്യ തീയതി മുതൽ ഇന്ന് വരെയുള്ള എല്ലാ തീയതികളും തുടർച്ചയായി (ഒരു ദിവസം പോലും വിടാതെ) ലൂപ്പ് ചെയ്യാൻ പോകുന്നു.
+    const sortedDbDates = Object.keys(dailyData).sort((a, b) => new Date(a) - new Date(b));
+    let reportRows = [];
+    let pendingGpaySettlement = 0;
 
     let totalCash = 0;
     let totalGpay = 0;
     let totalProfit = 0;
 
-    const all = [
-      ...transactions.map((t) => ({ ...t.toObject(), category: "tx" })),
-      ...expenses.map((e) => ({ ...e.toObject(), category: "expense" })),
-      ...balances.map((b) => ({ ...b.toObject(), category: "balance" })),
-    ];
+    if (sortedDbDates.length > 0) {
+      let currentDate = new Date(sortedDbDates[0]); // ആദ്യത്തെ തീയതി
+      
+      // ഇന്നത്തെ തീയതി (ഇന്ത്യൻ സമയം വെച്ച് കൃത്യമായി എടുക്കുന്നു)
+      const todayStr = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Kolkata" });
+      const maxDate = new Date(todayStr); // ഇന്ന് വരെയുള്ള ദിവസങ്ങൾ മാത്രം ലൂപ്പ് ചെയ്താൽ മതി
 
-    all.sort((a, b) => new Date(a.date) - new Date(b.date));
+      while (currentDate <= maxDate) {
+        const dateStr = currentDate.toISOString().split("T")[0];
+        const dayData = dailyData[dateStr] || { transactions: [], expenses: [], balances: [] };
+        const isInWindow = dateStr >= from && dateStr <= to;
 
-    const groupedDays = {};
-
-    all.forEach((item) => {
-      const date = item.date.toISOString().split("T")[0];
-      let name = "";
-      let cashIn = 0;
-      let bankIn = 0;
-      let out = 0;
-      let ed = 0;
-      let psaAdd = 0;
-      let psaDeduct = 0;
-      let currentbankAdd = 0;
-      let savingsbankAdd = 0;
-      let edAdd = 0;
-      let gpayAmount = 0;
-      let splitCash = 0; // 🟢 ഗ്രൂപ്പിംഗിനായി സ്പ്ലിറ്റ് ക്യാഷ് എടുത്തു
-
-      if (item.category === "tx") {
-        name = item.serviceName;
-        cashIn = item.cashAmount || 0;
-        bankIn = item.bankAmount || 0;
-        ed = item.edistrictAmount || 0;
-        psaDeduct = item.psaAmount || 0;
-        gpayAmount = item.gpayAmount || 0;
-        splitCash = item.splitCash || 0; // 🟢
-
-        totalCash += item.splitCash || 0;
-        totalGpay += item.gpayAmount || 0;
-        totalProfit += item.profit || 0;
-      } else if (item.category === "expense") {
-        name = item.expenseName;
-        out = item.amount;
-        totalCash -= item.amount || 0;
-      } else if (item.category === "balance") {
-        name = item.type;
-        if (item.type === "SBI Current Account") {
-          out = item.amount;
-          currentbankAdd = item.amount;
-        } else if (item.type === "SBI Savings Account") {
-          out = item.amount;
-          savingsbankAdd = item.amount;
-        } else if (item.type === "Edistrict") {
-          currentbankAdd = currentbankAdd - item.amount;
-          edAdd += item.amount;
-        } else if (item.type === "PSA") {
-          psaAdd = item.amount;
+        // 🟢 എ) [T+1 SETTLEMENT]: ഇന്നലത്തെ ജിപേ തുക ഉണ്ടെങ്കിൽ അത് ഇന്ന് രാവിലെ SBI Current-ലേക്ക് കൂട്ടുന്നു.
+        if (pendingGpaySettlement > 0) {
+          sbiCurrent += pendingGpaySettlement;
+          
+          if (isInWindow) {
+            reportRows.push({
+              date: dateStr,
+              serviceName: `Paytm Settlement (₹${pendingGpaySettlement.toLocaleString("en-IN")})`,
+              in: 0,
+              out: 0,
+              cashBalance: cash,
+              sbiCurrent,
+              sbiSavings,
+              edistrict,
+              psa,
+            });
+          }
+          pendingGpaySettlement = 0; // സെറ്റിൽമെന്റ് കഴിഞ്ഞു
         }
+
+        let todaysGpay = 0;
+
+        // ബി) സർവീസ് ട്രാൻസാക്ഷനുകൾ
+        dayData.transactions.forEach((item) => {
+          cash += item.splitCash || 0;
+          sbiCurrent -= item.bankAmount || 0;
+          edistrict -= item.edistrictAmount || 0;
+          psa -= item.psaAmount || 0;
+          todaysGpay += item.gpayAmount || 0;
+
+          if (isInWindow) {
+            totalCash += item.splitCash || 0;
+            totalGpay += item.gpayAmount || 0;
+            totalProfit += item.profit || 0;
+
+            reportRows.push({
+              date: dateStr,
+              serviceName: item.serviceName,
+              in: (item.cashAmount || 0) + (item.bankAmount || 0),
+              out: 0,
+              cashBalance: cash,
+              sbiCurrent,
+              sbiSavings,
+              edistrict,
+              psa,
+          });
+          }
+        });
+
+        // സി) എക്സ്പെൻസുകൾ
+        dayData.expenses.forEach((item) => {
+          cash -= item.amount || 0;
+          if (isInWindow) {
+            totalCash -= item.amount || 0;
+            reportRows.push({
+              date: dateStr,
+              serviceName: item.expenseName,
+              in: 0,
+              out: item.amount,
+              cashBalance: cash,
+              sbiCurrent,
+              sbiSavings,
+              edistrict,
+              psa,
+            });
+          }
+        });
+
+        // ഡി) ബാലൻസ് ട്രാൻസ്ഫറുകൾ
+        dayData.balances.forEach((item) => {
+          if (item.type === "SBI Current Account") {
+            cash -= item.amount;
+            sbiCurrent += item.amount;
+          } else if (item.type === "SBI Savings Account") {
+            cash -= item.amount;
+            sbiSavings += item.amount;
+          } else if (item.type === "Edistrict") {
+            sbiCurrent -= item.amount;
+            edistrict += item.amount;
+          } else if (item.type === "PSA") {
+            psa += item.amount;
+          }
+
+          if (isInWindow) {
+            reportRows.push({
+              date: dateStr,
+              serviceName: item.type,
+              in: 0,
+              out: item.amount,
+              cashBalance: cash,
+              sbiCurrent,
+              sbiSavings,
+              edistrict,
+              psa,
+            });
+          }
+        });
+
+        // 🟢 ഇന്നത്തെ ജിപേ നാളത്തെ ലൂപ്പിലേക്ക് മാറ്റിവെക്കുന്നു
+        pendingGpaySettlement = todaysGpay;
+
+        // അടുത്ത ദിവസത്തിലേക്ക് ലൂപ്പ് മാറ്റുന്നു
+        currentDate.setDate(currentDate.getDate() + 1);
       }
+    }
 
-      const key = `${date}_${name}`;
+    // തീയതി ക്രമത്തിൽ സോർട്ട് ചെയ്യുന്നു
+    reportRows.sort((a, b) => new Date(a.date) - new Date(b.date));
 
-      if (!groupedDays[key]) {
-        groupedDays[key] = {
-          date,
-          serviceName: name,
-          cashIn: 0,
-          bankIn: 0,
-          out: 0,
-          ed: 0,
-          psaAdd: 0,
-          psaDeduct: 0,
-          currentbankAdd: 0,
-          savingsbankAdd: 0,
-          edAdd: 0,
-          gpayAmount: 0,
-          splitCash: 0, // 🟢 ഒബ്‌ജക്റ്റിൽ ഇനിഷ്യലൈസ് ചെയ്തു
-        };
-      }
-
-      groupedDays[key].cashIn += cashIn;
-      groupedDays[key].bankIn += bankIn;
-      groupedDays[key].out += out;
-      groupedDays[key].ed += ed;
-      groupedDays[key].psaAdd += psaAdd;
-      groupedDays[key].psaDeduct += psaDeduct;
-      groupedDays[key].currentbankAdd += currentbankAdd;
-      groupedDays[key].savingsbankAdd += savingsbankAdd;
-      groupedDays[key].edAdd += edAdd;
-      groupedDays[key].gpayAmount += gpayAmount;
-      groupedDays[key].splitCash += splitCash; // 🟢 ദിവസേനയുള്ള സ്പ്ലിറ്റ് ക്യാഷ് കൂട്ടുന്നു
+    return res.status(200).json({
+      data: reportRows,
+      totals: {
+        cash: totalCash,
+        gpay: totalGpay,
+        profit: totalProfit,
+      },
     });
-
-    let result = Object.values(groupedDays);
-    result.sort((a, b) => new Date(a.date) - new Date(b.date));
-
-    // ഈ വിൻഡോയിലെ ഓരോ ദിവസത്തെയും ആകെ ജിപേ സൂക്ഷിക്കുന്ന മാപ്പ്
-    const currentWindowGpay = {};
-    result.forEach((row) => {
-      currentWindowGpay[row.date] = (currentWindowGpay[row.date] || 0) + row.gpayAmount;
-    });
-
-    // Calculate final running balances step-by-step
-    result = result.map((row) => {
-      // 🟢 തിരുത്തിയത്: ടോട്ടൽ ഇൻകമിങ് കൂട്ടുന്നതിന് പകരം കയ്യിൽ കിട്ടിയ പണം (row.splitCash) മാത്രം കൂട്ടുന്നു. ജിപേ ഓട്ടോമാറ്റിക്കായി ഇതിൽ നിന്നും ഒഴിവാകും!
-      cash += row.splitCash;
-      cash -= row.out;
-
-      // എക്സിസ്റ്റിംഗ് ബാങ്ക് കാൽക്കുലേഷൻ
-      sbiCurrent = sbiCurrent + row.currentbankAdd - row.bankIn;
-
-      // T+1 Settlement Logic for Current Rows:
-      const d = new Date(row.date);
-      d.setDate(d.getDate() - 1);
-      const yesterdayKey = d.toISOString().split("T")[0];
-
-      if (currentWindowGpay[yesterdayKey]) {
-        sbiCurrent += currentWindowGpay[yesterdayKey];
-        currentWindowGpay[yesterdayKey] = 0; 
-      }
-
-      sbiSavings = sbiSavings + row.savingsbankAdd;
-      edistrict -= row.ed;
-      edistrict += row.edAdd;
-      psa += row.psaAdd;
-      psa -= row.psaDeduct;
-
-      return {
-        date: row.date,
-        serviceName: row.serviceName,
-        in: row.cashIn + row.bankIn, // ടേബിളിൽ കാണിക്കുന്ന ടോട്ടൽ ബിസിനസ് ഇൻകമിംഗ് പഴയത് പോലെ തന്നെ വരും
-        out: row.out,
-        cashBalance: cash, // 🟢 ഇപ്പോൾ ക്യാഷ് ബാലൻസ് 100% കൃത്യമായിരിക്കും
-        sbiCurrent, 
-        sbiSavings,
-        edistrict,
-        psa,
-      };
-    });
-
-    // 🟢 ഇതിനായി getFinancialReport-ന്റെ ഏറ്റവും അവസാന ഭാഗത്ത് മാറ്റം വരുത്താം
-
-// നിലവിലെ ലിസ്റ്റിലെ അവസാനത്തെ വരി എടുക്കുക
-const lastRow = result[result.length - 1];
-const todayStr = new Date().toISOString().split("T")[0];
-
-// അവസാനത്തെ വരി ഇന്നത്തെ തീയതി അല്ലെങ്കിലും, ഇന്നലത്തെ ജിപേ തുക ക്രെഡിറ്റ് ആകാനുണ്ടെങ്കിൽ:
-if (lastRow && lastRow.date !== todayStr) {
-  const lastRowDate = new Date(lastRow.date);
-  
-  // റിപ്പോർട്ടിലെ അവസാന വരിയുടെ തൊട്ടടുത്ത ദിവസത്തെ തീയതി നോക്കുന്നു
-  const nextDay = new Date(lastRowDate);
-  nextDay.setDate(nextDay.getDate() + 1);
-  const nextDayStr = nextDay.toISOString().split("T")[0];
-
-  // ഇന്നലത്തെ ജിപേ തുക ഉണ്ടോ എന്ന് ചെക്ക് ചെയ്യുന്നു
-  if (currentWindowGpay[lastRow.date]) {
-    sbiCurrent += currentWindowGpay[lastRow.date];
-    currentWindowGpay[lastRow.date] = 0; // ക്ലിയർ ചെയ്യുന്നു
-
-    // ഒരു ഡമ്മി റോ (Dummy Row) ആയി ഇന്നത്തെ ബാലൻസ് റിപ്പോർട്ടിലേക്ക് പുഷ് ചെയ്യുന്നു
-    result.push({
-      date: nextDayStr,
-      serviceName: "Paytm Settlement (T+1)",
-      in: 0,
-      out: 0,
-      cashBalance: cash,
-      sbiCurrent, // 🟢 ഇവിടെ ഇന്നലത്തെ തുക കൃത്യമായി പ്ലസ് ആയിട്ടുണ്ടാകും
-      sbiSavings,
-      edistrict,
-      psa,
-    });
-  }
-}
-
-// Return status 200 with structured response data JSON (ഇത് നിങ്ങളുടെ പഴയ കോഡ് തന്നെ)
-return res.status(200).json({
-  data: result,
-  totals: {
-    cash: totalCash,
-    gpay: totalGpay,
-    profit: totalProfit,
-  },
-});
 
   } catch (error) {
     console.error("Error in financial report generation:", error);
